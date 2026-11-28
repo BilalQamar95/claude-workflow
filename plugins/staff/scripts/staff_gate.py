@@ -13,6 +13,10 @@ hashes of the test files and protected config outside the repo and mark the task
 verify <task>: for the locked task, check the locked tests and protected config are unchanged,
 run the trivial checks against the commit at lock time, the locked tests, the suite and diff
 coverage, then write evidence keyed by the working tree's git hash.
+scope <task>: tag the change from its paths and the contract, and record which review
+checklist sections run and which are skipped.
+repro <task> <file>: run a review finding's proposed test and record whether it confirms the
+finding (fails), refutes it (passes) or cannot run.
 hook <event>: the logic behind the plugin's hooks, reading the hook payload from stdin.
 Exit 0 pass, 1 checks failed, 2 cannot run.
 """
@@ -34,7 +38,7 @@ from pathlib import Path
 
 CONFIG = ".staff-gate.toml"
 TOOLS = ("format", "lint", "typecheck")
-KNOWN_KEYS = {"test_command", "test_roots", "tools", "protected_config", "coverage_threshold"}
+KNOWN_KEYS = {"test_command", "test_roots", "tools", "protected_config", "coverage_threshold", "review"}
 EXAMPLE = f"""Create {CONFIG} in the repo root, for example:
 
     test_command = ["uv", "run", "pytest", "-q"]
@@ -128,6 +132,15 @@ def load_config(root):
     globs = cfg.get("protected_config", [])
     if not (isinstance(globs, list) and all(isinstance(g, str) and g for g in globs)):
         raise Stop(f"{CONFIG}: protected_config must be a list of glob strings")
+    review = cfg.get("review", {})
+    tags = review.get("tags", {}) if isinstance(review, dict) else None
+    if not isinstance(tags, dict) or set(review) - {"tags"}:
+        raise Stop(f"{CONFIG}: [review] takes only a [review.tags] table")
+    for tag, gs in tags.items():
+        if tag not in TAG_GLOBS:
+            raise Stop(f"{CONFIG}: unknown tag [review.tags] {tag}; known: {', '.join(TAG_GLOBS)}")
+        if not (isinstance(gs, list) and all(isinstance(g, str) and g for g in gs)):
+            raise Stop(f"{CONFIG}: [review.tags] {tag} must be a list of glob strings")
     thr = cfg.get("coverage_threshold")
     if thr is not None and not (isinstance(thr, (int, float)) and not isinstance(thr, bool) and 0 <= thr <= 100):
         raise Stop(f"{CONFIG}: coverage_threshold must be a number from 0 to 100")
@@ -360,10 +373,14 @@ def _w(rec):
 def _crash(report):
     rc = getattr(report.longrepr, "reprcrash", None)
     return (rc.path, rc.message) if rc else (None, str(report.longrepr or ""))
+def _frames(report):
+    tb = getattr(report.longrepr, "reprtraceback", None)
+    locs = [getattr(e, "reprfileloc", None) for e in getattr(tb, "reprentries", [])]
+    return [os.path.abspath(l.path) for l in locs if l]
 def pytest_runtest_logreport(report):
     path, msg = _crash(report)
     _w({"node": report.nodeid, "when": report.when, "outcome": report.outcome,
-        "xfail": hasattr(report, "wasxfail"), "path": path, "message": msg})
+        "xfail": hasattr(report, "wasxfail"), "path": path, "message": msg, "frames": _frames(report)})
 def pytest_collectreport(report):
     if report.failed:
         path, msg = _crash(report)
@@ -448,6 +465,9 @@ def load_contract(root, cfg, path):
             problems.append(f"{where}.verify.type: test, eval or manual")
     if acs and not any(isinstance(a, dict) and isinstance(a.get("verify"), dict) and a["verify"].get("type") == "test" for a in acs):
         problems.append("acceptance: at least one criterion must be verified by a test, or there is nothing to lock")
+    tags = c.get("tags", [])
+    if not (isinstance(tags, list) and all(isinstance(t, str) and t in TAG_GLOBS for t in tags)):
+        problems.append(f"tags: list of checklist tags, from: {', '.join(TAG_GLOBS)}")
     deps = c.get("allowed_new_deps", [])
     if not (isinstance(deps, list) and all(isinstance(d, str) for d in deps)):
         problems.append("allowed_new_deps: list of package names")
@@ -881,6 +901,136 @@ def verify_task(root, cfg, task):
     return 1 if failed else 0
 
 
+# ---- scope <task> and repro <task> <file> ----------------------------------------------------
+
+CHECKLIST = Path(__file__).resolve().parents[1] / "skills" / "build" / "checklist.md"
+# Default path globs per checklist tag; `[review.tags]` in the gate config replaces a tag's list.
+# Broad on purpose: a wrong tag adds a checklist section, a missing one skips it.
+TAG_GLOBS = {
+    "db": ["**/models.py", "**/models/**", "**/migrations/**", "**/alembic/**", "**/repositories/**", "**/*.sql"],
+    "api": ["**/views.py", "**/views/**", "**/serializers.py", "**/urls.py", "**/api/**", "**/routers/**",
+            "**/routes/**", "**/endpoints/**", "**/schemas.py"],
+    "auth": ["**/*auth*", "**/*auth*/**", "**/permissions.py", "**/*login*", "**/*session*", "**/middleware*"],
+    "async": ["**/tasks.py", "**/tasks/**", "**/celery*", "**/workers/**", "**/*worker*", "**/consumers*", "**/jobs/**"],
+    "integration": ["**/clients/**", "**/*client*.py", "**/integrations/**", "**/*webhook*"],
+    "cache": ["**/*cache*"],
+    "migration": ["**/migrations/**", "**/alembic/**"],
+    "ai": ["**/prompts/**", "**/*prompt*", "**/llm/**", "**/*llm*", "**/agents/**", "**/*agent*.py"],
+    "rag": ["**/rag/**", "**/*rag*.py", "**/*embedding*", "**/*retriev*", "**/*vector*"],
+    "langgraph": ["**/graphs/**", "**/*graph*.py"],
+    "mcp": ["**/mcp/**", "**/*mcp*"],
+    "frontend": ["**/*.tsx", "**/*.jsx", "**/*.ts", "**/*.vue", "**/*.css", "**/*.scss", "**/frontend/**", "**/templates/**"],
+    "infra": ["**/Dockerfile*", "**/docker-compose*", "**/compose*.y*ml", ".github/workflows/**", "**/*.tf",
+              "**/k8s/**", "**/helm/**", "**/deploy/**"],
+}
+VERDICTS = ("confirmed", "refuted", "cannot run")
+
+
+def checklist_sections():
+    """[(id, title, tags or None for always, reviewer)] from the plugin's checklist."""
+    text = CHECKLIST.read_text() if CHECKLIST.is_file() else ""
+    out = [(m[1], m[2], None if m[3] == "always" else {t.strip() for t in m[3].split(",")}, m[4])
+           for m in re.finditer(r"^## (\S+)\. (.+)\n\nTags: ([^.]+)\. Reviewer: ([\w-]+)\.", text, re.M)]
+    if not out:
+        raise Stop(f"no checklist sections in {CHECKLIST}; reinstall the plugin.")
+    return out
+
+
+def active_record(root, task):
+    """The lock record of the task active in this worktree."""
+    if not TASK_ID.fullmatch(task):
+        raise Stop(f"not a task id: {task!r}")
+    m = marker(root)
+    if (m.read_text().strip() if m.is_file() else None) != task:
+        raise Stop(f"{task} is not the active task in this worktree; lock it first.")
+    rec = load_json(task_dir(root, task) / "contract.json")
+    if not rec or not isinstance(rec.get("head_at_lock"), str):
+        raise Stop(f"locked record for {task} is missing or unreadable; ask the user.")
+    return rec
+
+
+def scope(root, cfg, task):
+    rec, d = active_record(root, task), task_dir(root, task)
+    changed = sorted(set(zlist(root, "diff", "-z", "--name-only", "--no-renames", rec["head_at_lock"], "--"))
+                     | set(zlist(root, "ls-files", "-z", "--others", "--exclude-standard")) - set(zlist(root, "ls-files", "-z", "--others", "--", ".scratch")))
+    why = {t: ["contract"] for t in rec.get("tags", []) if t in TAG_GLOBS}
+    for tag, gs in {**TAG_GLOBS, **cfg.get("review", {}).get("tags", {})}.items():
+        rx = [glob_rx(g) for g in gs]
+        if hits := [f for f in changed if any(r.fullmatch(f) for r in rx)]:
+            why.setdefault(tag, []).append(hits[0] + (f" and {len(hits) - 1} more" if len(hits) > 1 else ""))
+    run, skipped = [], []
+    for sid, title, tags, reviewer in checklist_sections():
+        hit = sorted(tags & why.keys()) if tags else []
+        if tags is None or hit:
+            run.append({"id": sid, "title": title, "reviewer": reviewer, "why": "always" if tags is None else ", ".join(hit)})
+        else:
+            skipped.append({"id": sid, "title": title, "why": f"no matching tag (needs {', '.join(sorted(tags))})"})
+    write_atomic(d / "scope.json", json.dumps({"tree": tree_hash(root), "tags": why, "run": run, "skipped": skipped,
+                                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=2) + "\n")
+    print("tags: " + ("; ".join(f"{t} ({', '.join(w)})" for t, w in sorted(why.items())) or "none"))
+    for reviewer in sorted({s["reviewer"] for s in run}):
+        print(f"{reviewer}: sections " + ", ".join(s["id"] for s in run if s["reviewer"] == reviewer))
+    print("skipped: " + (", ".join(f"{s['id']} {s['why']}" for s in skipped) or "none"))
+    print(f"checklist: {CHECKLIST}")
+    return 0
+
+
+def repro_verdict(path, recs, root):
+    """(verdict, reason) for one repro file's report records."""
+    first = lambda r: (r["message"].strip().splitlines() or [""])[0]
+    if bad := next((r for r in recs if r["when"] != "call" and r["outcome"] == "failed"), None):
+        return "cannot run", f"{bad['when']} failed in {bad['node']}: {first(bad)}"
+    if skip := next((r for r in recs if r["outcome"] == "skipped"), None):
+        return "cannot run", f"{skip['node']} is {'xfail' if skip['xfail'] else 'skipped'}"
+    calls = [r for r in recs if r["when"] == "call"]
+    if not calls:
+        return "cannot run", "no test ran: not found, or a collection or import error"
+    inside = lambda p: bool(p) and (q := rel(root, p)) is not None and not VENDORED.search(q)
+    source = lambda p: inside(p) and not rel(root, p).startswith(".scratch/")
+    confirmed = []
+    for r in calls:
+        if r["outcome"] == "failed" and not ASSERTION.match(first(r)):
+            # An error proves the finding only when the code under test raised it, directly or through a library it called.
+            if not (source(r["path"]) or (not inside(r["path"]) and any(map(source, r.get("frames", []))))):
+                return "cannot run", f"{r['node']} errors outside the code under test: {first(r)}"
+        if r["outcome"] == "failed":
+            confirmed.append(f"{r['node']}: {first(r)}")
+    return ("confirmed", "; ".join(confirmed)[:300]) if confirmed else ("refuted", "every test in the file passed")
+
+
+PYTEST_FILES = ("conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def repro(root, cfg, task, file):
+    active_record(root, task)
+    findings = (root / ".scratch" / task / "findings").resolve()
+    f = Path(file).resolve()  # relative to the current directory, like any CLI path
+    if not (f.is_relative_to(findings) and f.is_file() and f.name.startswith("test_") and f.suffix == ".py"):
+        raise Stop(f"a repro is a test_*.py file under {findings}; got {file}")
+    # pytest reads conftest and ini files up from the test file, and imports modules next to it
+    planted = [x for x in findings.rglob("*") if x.is_file() and "__pycache__" not in x.parts
+               and not (x.name.startswith("test_") and x.suffix == ".py")]
+    planted += [d / n for d in (findings.parent, findings.parent.parent) for n in PYTEST_FILES if (d / n).exists()]
+    if planted:
+        raise Stop("a repro runs on its own; remove " + ", ".join(sorted(rel(root, x) or str(x) for x in planted)))
+    path = rel(root, f)
+    records, out = run_with_report(root, cfg, [path])
+    verdict, why = repro_verdict(path, for_ref(records, path), root)
+    if not records:
+        why += "; the gate's pytest plugin wrote nothing: test_command must run pytest in this environment"
+    d = task_dir(root, task)
+    runs = load_json(d / "repro.json") or {}
+    prev = runs.get(path)
+    runs[path] = {"verdict": verdict, "why": why, "sha": sha(f), "tree": tree_hash(root),
+                  "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "earlier": (prev.get("earlier", []) + [prev["verdict"]]) if prev else []}
+    write_atomic(d / "repro.json", json.dumps(runs, indent=2) + "\n")
+    if verdict == "cannot run":
+        print("  test output (last lines):\n" + "\n".join(f"    {l}" for l in out[-15:]))
+    print(f"repro: {verdict} {path}: {why}")
+    return 0
+
+
 # ---- packet <task> --------------------------------------------------------------------------
 
 NOTES = {"summary": "Summary", "review results": "Review results", "decisions": "Decisions",
@@ -1010,6 +1160,69 @@ def current_pass(d, ev):
     return bool(ev) and ev.get("result") == "pass" and ev.get("record") == sha(d / "contract.json")
 
 
+SEVERITY = {"blocker": 0, "major": 1, "minor": 2}
+
+
+def finding_rows(root, task, d, passed):
+    """Rows for the review findings table, ranked: confirmed blockers and majors, plausible, minor, refuted."""
+    f = root / ".scratch" / task / "findings.json"
+    runs, rows, problem = load_json(d / "repro.json") or {}, [], None
+    try:
+        listed = json.loads(f.read_text()) if f.is_file() else []
+        listed = listed.get("findings", []) if isinstance(listed, dict) else listed
+        if not (isinstance(listed, list) and all(isinstance(x, dict) for x in listed)):
+            raise ValueError("expected a list of finding objects")
+    except (OSError, ValueError, RecursionError) as e:
+        listed, problem = [], f"`{f}` is unreadable ({e}), so only the gate's repro runs are listed."
+    suite = {}
+    for x in zlist(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"):
+        # shortcut: a test-named file counts as in the suite even outside the collected paths; record collected nodes if that matters
+        if not x.startswith(".scratch/") and re.fullmatch(r"test_.*\.py|.*_test\.py", Path(x).name) and not VENDORED.search(x):
+            suite.setdefault(sha(root / x), []).append(x)
+    seen = set()
+    for x in listed + [{"id": "(not listed)", "repro": r} for r in runs]:
+        repro = x.get("repro") if isinstance(x.get("repro"), str) else None
+        if repro in seen:
+            continue
+        seen.add(repro) if repro else None
+        run = runs.get(repro) if repro else None
+        if run:
+            verdict = run["verdict"]
+            flips = [v for v in run.get("earlier", []) if v != verdict]
+            shown = (f"{verdict} (measured): {run['why']}" + ("; the file changed after this run" if sha(root / repro) != run["sha"] else "")
+                     + (f"; earlier runs said {', '.join(flips)}" if flips else ""))
+        else:
+            verdict = "not run" if repro else str(x.get("verdict") or "plausible")
+            shown = f"not run: `repro` has no record of {repro}" if repro else f"{verdict} (agent-written)"
+        test = ""
+        if run and verdict == "confirmed":  # an agent-written verdict has no repro to look for
+            hits = suite.get(run["sha"], [])
+            test = (", ".join(hits) + (", in the suite and passing" if passed else ", in the suite")) if hits else "not in the suite"
+        where = f" ({x['file']}:{x.get('line', '?')})" if x.get("file") else ""
+        sev = str(x.get("severity") or "?")
+        rank = 4 if verdict == "refuted" else 0 if verdict == "confirmed" and sev != "minor" else 2 if sev == "minor" else 1
+        rows.append((rank, SEVERITY.get(sev, 3), f"| {cell(x.get('id', '?'))} | {cell(sev)} | {cell(str(x.get('claim', '')) + where)} "
+                                                 f"| {cell(shown)} | {cell(test)} |"))
+    return [r for *_, r in sorted(rows, key=lambda r: r[:2])], problem
+
+
+def scope_lines(d):
+    s = load_json(d / "scope.json")
+    if not s:
+        return ["Not recorded: `scope` was not run for this task."]
+    return [f"*Measured: from `scope` at {cell(s.get('at'))}, tree `{cell(s.get('tree'))}`.*", "",
+            "- Tags: " + ("; ".join(f"{cell(k)} ({', '.join(map(cell, v))})" for k, v in sorted(s.get("tags", {}).items())) or "none"),
+            "- Sections run: " + ("; ".join(f"{cell(x['id'])} {cell(x['title'])} ({cell(x['reviewer'])}, {cell(x['why'])})" for x in s.get("run", [])) or "none"),
+            "- Sections skipped: " + ("; ".join(f"{cell(x['id'])} {cell(x['title'])}: {cell(x['why'])}" for x in s.get("skipped", [])) or "none")]
+
+
+def ruling_lines(root, task):
+    out = []
+    for f in sorted(x for x in (root / ".scratch" / task / "rulings").glob("*.md") if x.is_file()):
+        out += ["", f"Arbiter ruling `{cell(f.name)}`. *Arbiter-written: a claim, not a measurement.*", "", quoted(f.read_text(errors="replace"))]
+    return out
+
+
 def render_packet(root, task, rec, d, status, ev, notes, notes_path):
     checks = {c["check"]: c for c in (ev or {}).get("checks", [])}
     att = load_json(d / "attempts.json") or {}
@@ -1036,11 +1249,18 @@ def render_packet(root, task, rec, d, status, ev, notes, notes_path):
     out += ["", "## Test strength", "", "*Measured.*", "",
             f"- Diff coverage: {cell(cov['lines'][0]) if cov and cov['lines'] else 'not measured'}",
             "- Mutation testing: not measured until stage 3.", "- Property tests: not measured until stage 3.",
-            "", "## Review results", "", say("review results"),
+            "", "## Review results", "", say("review results"), "", "## Review findings", "",
+            f"*Verdicts marked measured come from the gate's `repro` runs; ids, severities and claims are agent-written, "
+            f"from `.scratch/{task}/findings.json`.*", ""]
+    rows, problem = finding_rows(root, task, d, status.startswith("gate passed"))
+    out += ([problem, ""] if problem else []) + (["| Finding | Severity | Claim | Verdict | Regression test |", "|---|---|---|---|---|", *rows]
+                                                 if rows else ["No review findings recorded."])
+    out += ["", "## Checklist scope", "", *scope_lines(d),
             "", "## Test amendments and disputes", "", "*Measured: amendments recorded by `lock --amend`.*", ""]
     out.append(bullets([f"{cell(a['at'])}: {cell(a['reason'])} (changed: {', '.join(map(cell, a['changed'])) or 'no files'}"
                         f"{'; contract: ' + ', '.join(map(cell, a['contract_changes'])) if a.get('contract_changes') else ''})"
                         for a in rec.get("amendments", [])]))
+    out += ruling_lines(root, task)
     if rec.get("tier") == "critical":
         out += ["", "## Read these hunks", "", say("read these hunks")]
     manual = [f"{cell(ac['id'])}: {cell(ac['verify'].get('reason') or ac['statement'])}" for ac in acs if ac["verify"]["type"] == "manual"]
@@ -1534,6 +1754,11 @@ def main(argv=None):
     pk.add_argument("task", help="id of the locked task")
     pk.add_argument("--drop", metavar="REASON", help="the user ends the task without passing evidence")
     pk.add_argument("--ci", metavar="PR", help="add the client CI result (gh pr checks) to an existing packet")
+    sc = sub.add_parser("scope", parents=[common], help="tag the change and pick the review checklist sections")
+    sc.add_argument("task", help="id of the active task")
+    rp = sub.add_parser("repro", parents=[common], help="run a finding's proposed test and record the verdict")
+    rp.add_argument("task", help="id of the active task")
+    rp.add_argument("file", help="the test file, under .scratch/<task>/findings/")
     hk = sub.add_parser("hook", help="hook logic; reads the hook payload from stdin")
     hk.add_argument("event", choices=["pre-tool", "post-tool", "stop"])
     args = ap.parse_args(argv)
@@ -1558,6 +1783,10 @@ def main(argv=None):
         fresh_pyc(root)
         if args.cmd == "lock":
             return lock(root, cfg, args.contract, args.amend)
+        if args.cmd == "scope":
+            return scope(root, cfg, args.task)
+        if args.cmd == "repro":
+            return repro(root, cfg, args.task, args.file)
         if args.trivial == bool(args.task):
             raise Stop("give either the id of a locked task or --trivial.")
         if args.task:

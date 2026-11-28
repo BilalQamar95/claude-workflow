@@ -1311,3 +1311,196 @@ def test_relock_mid_implementation_keeps_the_diff_base_and_shows_changes(red, st
     assert rec["head_at_lock"] == base
     att = json.loads((task_state(state, red) / "attempts.json").read_text())
     assert att["streak"] == [] and att["total"] == 2
+
+
+# ---- scope and repro (stage 2b) ---------------------------------------------------------------
+
+def scope(repo, state):
+    return cli(repo, state, "scope", "t-mul")
+
+
+def test_scope_tags_from_paths_and_picks_sections(red, state):
+    lock_with(red, state)
+    write(red, "pkg/models.py", "X = 1\n")
+    code, out = scope(red, state)
+    assert code == 0 and "db (pkg/models.py)" in out, out
+    assert "checklist-reviewer: sections 1, 2, 3, 5, 6" in out and "spec-reviewer: sections 0" in out, out
+    assert "8 no matching tag (needs auth)" in out, out
+    rec = json.loads((task_state(state, red) / "scope.json").read_text())
+    assert rec["tags"] == {"db": ["pkg/models.py"]} and {"id": "21", "title": "Tests and verification",
+                                                         "reviewer": "test-integrity-reviewer", "why": "always"} in rec["run"]
+
+
+def test_scope_takes_tags_from_the_contract(red, state):
+    code, out = cli(red, state, "lock", contract(red, tags=["auth"]))
+    assert code == 0, out
+    code, out = scope(red, state)
+    assert code == 0 and "auth (contract)" in out and "sections 1, 8, 17" in out, out
+
+
+def test_scope_globs_can_be_replaced_per_repo(red, state):
+    cfg = red / ".staff-gate.toml"
+    cfg.write_text(cfg.read_text() + '\n[review.tags]\ndb = ["pkg/store/**"]\n')
+    lock_with(red, state)
+    write(red, "pkg/models.py", "X = 1\n")
+    write(red, "pkg/store/rows.py", "X = 1\n")
+    code, out = scope(red, state)
+    assert code == 0 and "db (pkg/store/rows.py)" in out, out
+
+
+def test_scope_sees_the_old_name_of_a_renamed_file(red, state):
+    roles = "".join(f"ROLE_{i} = {i}\n" for i in range(20))  # enough unchanged lines for git to see a rename
+    write(red, "pkg/auth.py", roles + "\n\ndef allowed(user):\n    return True\n")
+    sh(red, "git", "add", "-A")
+    sh(red, "git", "commit", "-qm", "auth")
+    lock_with(red, state)
+    sh(red, "git", "mv", "pkg/auth.py", "pkg/access.py")
+    write(red, "pkg/access.py", roles + "\n\ndef allowed(user):\n    return user.admin\n")
+    sh(red, "git", "add", "-A")
+    code, out = scope(red, state)
+    assert code == 0 and "auth (pkg/auth.py)" in out, out
+
+
+@pytest.mark.parametrize("where,tags,expect", [("contract", ["chain"], "tags: list of checklist tags"),
+                                               ("contract", [{"x": 1}], "tags: list of checklist tags"),
+                                               ("config", [], "unknown tag [review.tags] chain")])
+def test_unknown_tags_are_refused(red, state, where, tags, expect):
+    if where == "config":
+        cfg = red / ".staff-gate.toml"
+        cfg.write_text(cfg.read_text() + '\n[review.tags]\nchain = ["**"]\n')
+    code, out = cli(red, state, "lock", contract(red, tags=tags))
+    assert code == 2 and expect in out, out
+
+
+def test_scope_and_repro_need_the_active_task(red, state):
+    for args in (["scope", "t-mul"], ["repro", "t-mul", ".scratch/t-mul/findings/test_f.py"]):
+        code, out = cli(red, state, *args)
+        assert code == 2 and "not the active task" in out, out
+
+
+REPROS = [
+    ("assertion", "from pkg.calc import add\n\n\ndef test_f():\n    assert add(-1, -1) == -3\n", "confirmed"),
+    ("did-not-raise", "import pytest\nfrom pkg.calc import add\n\n\ndef test_f():\n    with pytest.raises(ValueError):\n        add(1, 2)\n", "confirmed"),
+    ("error-in-code", "from pkg.calc import add\n\n\ndef test_f():\n    add(None, 1)\n", "confirmed"),
+    ("passes", "from pkg.calc import add\n\n\ndef test_f():\n    assert add(1, 2) == 3\n", "refuted"),
+    ("import-error", "from pkg.nope import add\n\n\ndef test_f():\n    assert add(1, 2) == 4\n", "cannot run"),
+    ("fixture-error", "def test_f(no_such_fixture):\n    assert no_such_fixture\n", "cannot run"),
+    ("skipped", "import pytest\n\n\ndef test_f():\n    pytest.skip('later')\n", "cannot run"),
+    ("error-in-test", "def test_f():\n    assert undefined_name == 1\n", "cannot run"),
+    ("error-in-a-library-the-test-calls", "import json\n\n\ndef test_f():\n    assert json.loads('{bad') == {}\n", "cannot run"),
+    ("skipped-beside-a-pass", "import pytest\n\n\n@pytest.mark.skip\ndef test_f():\n    assert 0\n\n\ndef test_ok():\n    assert 1\n", "cannot run"),
+]
+
+
+@pytest.mark.parametrize("name,text,verdict", REPROS, ids=[r[0] for r in REPROS])
+def test_repro_records_the_verdict(red, state, name, text, verdict):
+    lock_with(red, state)
+    write(red, ".scratch/t-mul/findings/test_f.py", text)
+    code, out = cli(red, state, "repro", "t-mul", ".scratch/t-mul/findings/test_f.py")
+    assert code == 0 and f"repro: {verdict} .scratch/t-mul/findings/test_f.py" in out, out
+    rec = json.loads((task_state(state, red) / "repro.json").read_text())[".scratch/t-mul/findings/test_f.py"]
+    assert rec["verdict"] == verdict and rec["sha"] and rec["tree"]
+
+
+@pytest.mark.parametrize("path", ["tests/test_calc.py", ".scratch/t-mul/findings/../contract.json", ".scratch/t-mul/findings/f.py"])
+def test_repro_only_runs_files_under_the_findings_folder(red, state, path):
+    lock_with(red, state)
+    write(red, ".scratch/t-mul/findings/f.py", "def test_f():\n    assert 0\n")
+    code, out = cli(red, state, "repro", "t-mul", path)
+    assert code == 2 and "a repro is a test_*.py file under" in out, out
+
+
+def test_repro_counts_an_error_raised_through_a_library_the_code_calls(red, state):
+    lock_with(red, state)
+    write(red, "pkg/parse.py", "import json\n\n\ndef parse(s):\n    return json.loads(s)\n")
+    write(red, ".scratch/t-mul/findings/test_f.py", "from pkg.parse import parse\n\n\ndef test_f():\n    assert parse('{bad') is None\n")
+    code, out = cli(red, state, "repro", "t-mul", ".scratch/t-mul/findings/test_f.py")
+    assert code == 0 and "repro: confirmed" in out, out
+
+
+@pytest.mark.parametrize("planted", [".scratch/t-mul/findings/conftest.py", ".scratch/t-mul/findings/helper.py", ".scratch/pytest.ini"])
+def test_repro_refuses_files_that_change_how_it_runs(red, state, planted):
+    lock_with(red, state)
+    write(red, ".scratch/t-mul/findings/test_f.py", "def test_f():\n    assert 0\n")
+    write(red, planted, "")
+    code, out = cli(red, state, "repro", "t-mul", ".scratch/t-mul/findings/test_f.py")
+    assert code == 2 and f"a repro runs on its own; remove {planted}" in out, out
+
+
+def findings_task(red, state):
+    """Lock t-mul, ship neg with a bug, confirm it with a repro, fix it and promote the repro."""
+    with (red / ".git/info/exclude").open("a") as f:
+        f.write(".scratch/\n")
+    code, out = cli(red, state, "lock", contract(red))
+    assert code == 0, out
+    write(red, "pkg/calc.py", IMPL + "\n\ndef neg(a):\n    return a\n")
+    repros = {"test_neg.py": "from pkg.calc import neg\n\n\ndef test_neg_flips_the_sign():\n    assert neg(2) == -2\n",
+              "test_mul_sq.py": "from pkg.calc import mul\n\n\ndef test_square():\n    assert mul(2, 2) == 4\n",
+              "test_extra.py": "from pkg.calc import add\n\n\ndef test_zero():\n    assert add(0, 0) == 0\n"}
+    for name, text in repros.items():
+        write(red, f".scratch/t-mul/findings/{name}", text)
+        code, out = cli(red, state, "repro", "t-mul", f".scratch/t-mul/findings/{name}")
+        assert code == 0, out
+    write(red, "pkg/calc.py", IMPL + "\n\ndef neg(a):\n    return -a\n")
+    write(red, "tests/test_negation.py", repros["test_neg.py"])  # promoted under a new name, as the router says
+    write(red, "docs/neg.txt", repros["test_neg.py"])  # same content, but not a test
+    assert cli(red, state, "repro", "t-mul", ".scratch/t-mul/findings/test_mul_sq.py")[0] == 0  # a second run
+    assert cli(red, state, "scope", "t-mul")[0] == 0
+    code, out = verify(red, state)
+    assert code == 0, out
+    write(red, ".scratch/t-mul/packet-notes.md", NOTES)
+
+
+def test_packet_ranks_findings_and_shows_promoted_tests(red, state):
+    findings_task(red, state)
+    write(red, ".scratch/t-mul/findings.json", json.dumps([
+        {"id": "F2", "severity": "major", "claim": "mul squares wrong", "repro": ".scratch/t-mul/findings/test_mul_sq.py"},
+        {"id": "F3", "severity": "major", "claim": "no lock | ## Forged\nheading", "file": "pkg/calc.py", "line": 3},
+        {"id": "F1", "severity": "blocker", "claim": "neg keeps the sign", "repro": ".scratch/t-mul/findings/test_neg.py"}]))
+    write(red, ".scratch/t-mul/rulings/1.md", "## Verdict\nThe test stays.\n")
+    code, out = packet(red, state)
+    assert code == 0, out
+    text = (task_state(state, red) / "packet.md").read_text()
+    rows = [l for l in text.splitlines() if l.startswith(("| F", "| (not listed)")) and not l.startswith("| Finding")]
+    assert [r.split(" | ")[0] for r in rows] == ["| F1", "| F3", "| F2", "| (not listed)"], rows
+    assert "confirmed (measured)" in rows[0] and "| tests/test_negation.py, in the suite and passing |" in rows[0]
+    assert "plausible (agent-written)" in rows[1] and "no lock \\| ## Forged heading (pkg/calc.py:3)" in rows[1]
+    assert "refuted (measured): every test in the file passed" in rows[2] and "earlier runs" not in rows[2]
+    assert "\n## Forged" not in text and "```text\n## Verdict\nThe test stays.\n```" in text  # ruling fenced
+    assert "## Checklist scope" in text and "- Sections run: 0 Scope and intent (spec-reviewer, always)" in text
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[" * 100000], ids=["not-json", "deeply-nested"])
+def test_packet_survives_a_malformed_findings_file(red, state, bad):
+    findings_task(red, state)
+    write(red, ".scratch/t-mul/findings.json", bad)
+    (red / ".scratch/t-mul/rulings/1.md").mkdir(parents=True)
+    code, out = packet(red, state)
+    assert code == 0, out
+    text = (task_state(state, red) / "packet.md").read_text()
+    assert "is unreadable" in text and text.count("| (not listed)") == 3
+
+
+def test_packet_shows_a_verdict_another_review_gave(red, state):
+    findings_task(red, state)
+    write(red, ".scratch/t-mul/findings.json", json.dumps([
+        {"id": "R1", "source": "code-review", "severity": "major", "claim": "off by one", "verdict": "confirmed"}]))
+    code, out = packet(red, state)
+    text = (task_state(state, red) / "packet.md").read_text()
+    assert code == 0 and "| R1 | major | off by one | confirmed (agent-written) |" in text, out
+
+
+def test_packet_shows_a_verdict_that_changed_between_runs(red, state):
+    findings_task(red, state)
+    code, out = cli(red, state, "repro", "t-mul", ".scratch/t-mul/findings/test_neg.py")
+    assert code == 0 and "repro: refuted" in out, out
+    code, out = packet(red, state)
+    text = (task_state(state, red) / "packet.md").read_text()
+    assert code == 0 and "refuted (measured): every test in the file passed; earlier runs said confirmed" in text, out
+
+def test_packet_without_review_records_says_so(red, state):
+    passed(red, state)
+    write(red, ".scratch/t-mul/packet-notes.md", NOTES)
+    code, out = packet(red, state)
+    text = (task_state(state, red) / "packet.md").read_text()
+    assert code == 0 and "No review findings recorded." in text and "Not recorded: `scope` was not run" in text, out
