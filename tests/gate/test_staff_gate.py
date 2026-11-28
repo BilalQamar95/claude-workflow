@@ -1484,7 +1484,7 @@ def test_packet_survives_a_malformed_findings_file(red, state, bad):
 def test_packet_shows_a_verdict_another_review_gave(red, state):
     findings_task(red, state)
     write(red, ".scratch/t-mul/findings.json", json.dumps([
-        {"id": "R1", "source": "code-review", "severity": "major", "claim": "off by one", "verdict": "confirmed"}]))
+        {"id": "R1", "source": "security-review", "severity": "major", "claim": "off by one", "verdict": "confirmed"}]))
     code, out = packet(red, state)
     text = (task_state(state, red) / "packet.md").read_text()
     assert code == 0 and "| R1 | major | off by one | confirmed (agent-written) |" in text, out

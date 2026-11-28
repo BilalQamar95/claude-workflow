@@ -12,7 +12,7 @@ The caller gives you the task id, the findings file (`.scratch/<task>/findings.j
 
 ## 1. Pick
 
-Take each finding in the file that has a `proposed_test` and no `repro` yet. Skip findings whose `source` is `code-review` (that skill verifies its own) and those whose `proposed_test` is `null`: they stay plausible.
+Take each finding in the file that has a `proposed_test` and no `repro` yet. Skip those whose `proposed_test` is `null`: they stay plausible.
 
 ## 2. Write
 
