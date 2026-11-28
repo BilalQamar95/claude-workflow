@@ -32,11 +32,11 @@ Never edit source code, files under the test roots, any `conftest.py`, tool conf
 Run the repro command for each file, from the repo root. It prints `repro: confirmed|refuted|cannot run <file>: <reason>` and records the result; you can't change that record.
 
 - `cannot run` because of your test (an import path, a fixture, an error in the test itself): fix the test and run again, at most twice. If it still can't run, leave it: the finding stays plausible.
-- If the command fails with `Operation not permitted` (the sandbox), rerun it outside the sandbox through the normal permission prompt. If that is refused, stop and say so.
-- Exit 2 (`gate: cannot run`) or a traceback: stop and report the output.
+- If the command fails with `Operation not permitted` (the sandbox), rerun it outside the sandbox through the normal permission prompt. If that is refused (a background agent's prompt can't always be shown), leave the file as written and go on with the others; report it as `<id>: blocked by the sandbox <file>`, and the caller runs it.
+- Exit 2 (`gate: cannot run`) or a traceback: stop and report the output, with the lines for the findings done so far.
 
-After each run, set the finding's `repro` field in the findings file to the test file's repo-relative path, as the repro command printed it (Edit tool). Change nothing else in that file.
+After each run, or a run blocked by the sandbox, set the finding's `repro` field in the findings file to the test file's path from the repo root, `.scratch/<task>/findings/<file name>`, which is how the repro command prints it (Edit tool). Change nothing else in that file.
 
 ## 4. Report
 
-One line per finding: `<id>: <verdict> <file>: <reason as the gate printed it>`, or `<id>: plausible (<why no test>)`. Then one line with the counts. Don't argue with the verdicts.
+One line per finding: `<id>: <verdict> <file>: <reason as the gate printed it>`, `<id>: blocked by the sandbox <file>`, or `<id>: plausible (<why no test>)`. Then one line with the counts per verdict, blocked ones counted separately. Don't argue with the verdicts.
